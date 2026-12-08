@@ -21,7 +21,10 @@ export async function* streamAnthropic(
   }
 
   const anthropicApiKey = process.env.ANTHROPIC_API_KEY;
-  const anthropicModel = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+  const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+  const anthropicModel = requestedModel.startsWith('claude-')
+    ? requestedModel
+    : (process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5');
   let anthropicBase = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
   const anthropicUrl = anthropicBase.endsWith('/v1') ? `${anthropicBase}/messages` : `${anthropicBase}/v1/messages`;
   const allowMock = process.env.NODE_ENV !== 'production' && process.env.SELIXES_ALLOW_MOCK !== 'false';

@@ -38,6 +38,8 @@ export interface GatewayOverrides {
   cacheTtl:        number;
   semanticCache:   boolean;
   semanticThreshold: number;
+  isVoiceMode:     boolean;          // from x-selixes-mode: voice (case-insensitive)
+  voiceTtfbMs:     number;           // from x-selixes-voice-ttfb-ms, default 800, clamped 300-5000
 }
 
 const VALID_PROVIDERS = new Set(['openai', 'anthropic', 'gemini', 'ollama', 'vllm', 'local']);
@@ -45,12 +47,48 @@ const DEFAULT_CHAIN = process.env.DEFAULT_PROVIDER_CHAIN
   ? process.env.DEFAULT_PROVIDER_CHAIN.split(',').map((s) => s.trim().toLowerCase())
   : ['openai', 'anthropic'];
 const DEFAULT_TIMEOUT = 10000;
+export const DEFAULT_VOICE_TTFB_MS = 800;
+export const MIN_VOICE_TTFB_MS = 300;
+export const MAX_VOICE_TTFB_MS = 5000;
 
-function getHeader(headers: Record<string, any>, currentName: string, legacyName?: string): any {
-  return headers[currentName] ?? (legacyName ? headers[legacyName] : undefined);
+function getHeader(headers: Record<string, any> | undefined, currentName: string, legacyName?: string): any {
+  if (!headers) return undefined;
+  const direct = headers[currentName] ?? (legacyName ? headers[legacyName] : undefined);
+  if (direct !== undefined) return direct;
+  const target = currentName.toLowerCase();
+  const legacyTarget = legacyName?.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    const lower = key.toLowerCase();
+    if (lower === target || (legacyTarget && lower === legacyTarget)) {
+      return headers[key];
+    }
+  }
+  return undefined;
 }
 
-function parseOverrides(headers: Record<string, any>): GatewayOverrides {
+export function isClientAbortError(err: any): boolean {
+  if (!err) return false;
+  if (err.isClientAbort === true) return true;
+  if (err.statusCode === 499 || err.status === 499) return true;
+  if (err.code === 'CLIENT_ABORT' || err.code === 'ERR_CANCELED' || err.code === 'ABORT_ERR') return true;
+  if (err.name === 'AbortError' || err.name === 'CanceledError') return true;
+  if (err.message === 'Aborted') return true;
+  return false;
+}
+
+function createClientAbortException(message = 'Client aborted request (barge-in)'): HttpException {
+  const payload = {
+    statusCode: 499,
+    code: 'CLIENT_ABORT',
+    isClientAbort: true,
+    message,
+  };
+  const exc = new HttpException(payload, 499);
+  Object.assign(exc, payload);
+  return exc;
+}
+
+export function parseOverrides(headers: Record<string, any>): GatewayOverrides {
   const isTestMode = process.env.NODE_ENV === 'test' || process.env.GATEWAY_TEST_MODE === 'true';
 
   // Parse x-selixes-timeout.
@@ -94,7 +132,26 @@ function parseOverrides(headers: Record<string, any>): GatewayOverrides {
   const rawThreshold = parseFloat(getHeader(headers, 'x-selixes-semantic-threshold') ?? (process.env.SEMANTIC_CACHE_THRESHOLD || '0.95'));
   const semanticThreshold = Number.isFinite(rawThreshold) && rawThreshold >= 0 && rawThreshold <= 1 ? rawThreshold : 0.95;
 
-  return { timeoutMs, failoverPolicy, continuity, simulateOutage, cacheEnabled, cacheTtl, semanticCache, semanticThreshold };
+  // Parse voice agent mode headers (case-insensitive)
+  const rawMode = getHeader(headers, 'x-selixes-mode');
+  const isVoiceMode = typeof rawMode === 'string' && rawMode.trim().toLowerCase() === 'voice';
+  const rawVoiceTtfb = parseInt(String(getHeader(headers, 'x-selixes-voice-ttfb-ms') ?? ''), 10);
+  const voiceTtfbMs = Number.isFinite(rawVoiceTtfb)
+    ? Math.min(MAX_VOICE_TTFB_MS, Math.max(MIN_VOICE_TTFB_MS, rawVoiceTtfb))
+    : DEFAULT_VOICE_TTFB_MS;
+
+  return {
+    timeoutMs,
+    failoverPolicy,
+    continuity,
+    simulateOutage,
+    cacheEnabled,
+    cacheTtl,
+    semanticCache,
+    semanticThreshold,
+    isVoiceMode,
+    voiceTtfbMs,
+  };
 }
 
 export function shouldBypassSemanticCache(body: Record<string, any>, promptText: string): { bypass: boolean; reason?: string } {
@@ -182,17 +239,22 @@ export class GatewayService {
       `[Provider Configuration] Configured: [${configured.join(', ') || 'none'}], Unconfigured: [${unconfigured.join(', ')}]`,
     );
 
+    const breakerOptions = {
+      errorThresholdPercentage: 50,
+      resetTimeout: 10000,
+      errorFilter: (err: any) => isClientAbortError(err),
+    };
     this.openaiBreaker = new CircuitBreaker(
       (body: any, timeoutMs: number, signal?: AbortSignal) => this.callOpenAiInternal(body, timeoutMs, signal),
-      { errorThresholdPercentage: 50, resetTimeout: 10000 }
+      breakerOptions,
     );
     this.anthropicBreaker = new CircuitBreaker(
       (body: any, timeoutMs: number, signal?: AbortSignal) => this.callAnthropicInternal(body, timeoutMs, signal),
-      { errorThresholdPercentage: 50, resetTimeout: 10000 }
+      breakerOptions,
     );
     this.geminiBreaker = new CircuitBreaker(
       (body: any, timeoutMs: number, signal?: AbortSignal) => this.callGeminiInternal(body, timeoutMs, signal),
-      { errorThresholdPercentage: 50, resetTimeout: 10000 }
+      breakerOptions,
     );
   }
 
@@ -568,10 +630,13 @@ export class GatewayService {
       }
 
       // Model-aware provider prioritization: if caller requested a Claude or Gemini model, prioritize matching provider
-      if (body.model?.toLowerCase().includes('claude') && candidatePolicy.includes('anthropic')) {
+      const lowerModel = (body.model || '').toLowerCase();
+      if (lowerModel.includes('claude') && (candidatePolicy.includes('anthropic') || isProviderConfigured('anthropic'))) {
         candidatePolicy = ['anthropic', ...candidatePolicy.filter((p) => p !== 'anthropic')];
-      } else if (body.model?.toLowerCase().includes('gemini') && candidatePolicy.includes('gemini')) {
+      } else if (lowerModel.includes('gemini') && (candidatePolicy.includes('gemini') || isProviderConfigured('gemini'))) {
         candidatePolicy = ['gemini', ...candidatePolicy.filter((p) => p !== 'gemini')];
+      } else if (candidatePolicy.length === 0 && isProviderConfigured('gemini')) {
+        candidatePolicy = ['gemini'];
       }
 
       const ollamaConfigured = isProviderConfigured('ollama');
@@ -621,7 +686,7 @@ export class GatewayService {
 
         try {
           if (signal?.aborted) {
-            throw new HttpException({ message: 'Request aborted' }, 499);
+            throw createClientAbortException();
           }
           const result = await this.callProvider(provider, body, overrides.timeoutMs, signal);
           providerChain.push(`${provider}:${result.statusCode ?? 200}`);
@@ -645,6 +710,10 @@ export class GatewayService {
           });
           break;
         } catch (err: any) {
+          if (signal?.aborted || isClientAbortError(err)) {
+            this.logger.log(`[Barge-In] Client aborted request during ${provider}; skipping failover and circuit breaker penalty.`);
+            throw createClientAbortException();
+          }
           const code = err.statusCode ?? err.code ?? 'error';
           providerChain.push(`${provider}:${code}`);
           lastError = err;
@@ -955,7 +1024,10 @@ export class GatewayService {
   ): Promise<any> {
     const promptTokens = 120 + Math.floor(Math.random() * 40);
     const anthropicApiKey = process.env.ANTHROPIC_API_KEY;
-    const anthropicModel = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
+    const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+    const anthropicModel = requestedModel.startsWith('claude-')
+      ? requestedModel
+      : (process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5');
     let anthropicBase = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
     const anthropicUrl = anthropicBase.endsWith('/v1') ? `${anthropicBase}/messages` : `${anthropicBase}/v1/messages`;
 
@@ -1275,10 +1347,11 @@ export class GatewayService {
   ): Promise<any> {
     const promptTokens = 120 + Math.floor(Math.random() * 40);
     const geminiApiKey = process.env.GEMINI_API_KEY;
-    const targetModel = body.model === 'gemini-3.5-flash' || body.model === 'gemini-3.1-pro' 
-      ? body.model 
-      : 'gemini-3.5-flash';
-    const geminiBaseUrl = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/v1').replace(/\/+$/, '');
+    const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+    const targetModel = requestedModel.startsWith('gemini-')
+      ? requestedModel
+      : (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite');
+    const geminiBaseUrl = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, '');
     const geminiUrl = `${geminiBaseUrl}/chat/completions`;
 
     if (!geminiApiKey) {
@@ -2087,10 +2160,13 @@ export class GatewayService {
     }
 
     // Model-aware provider prioritization: if caller requested a Claude or Gemini model, prioritize matching provider
-    if (body.model?.toLowerCase().includes('claude') && candidatePolicy.includes('anthropic')) {
+    const lowerModelStream = (body.model || '').toLowerCase();
+    if (lowerModelStream.includes('claude') && (candidatePolicy.includes('anthropic') || isProviderConfigured('anthropic'))) {
       candidatePolicy = ['anthropic', ...candidatePolicy.filter((p) => p !== 'anthropic')];
-    } else if (body.model?.toLowerCase().includes('gemini') && candidatePolicy.includes('gemini')) {
+    } else if (lowerModelStream.includes('gemini') && (candidatePolicy.includes('gemini') || isProviderConfigured('gemini'))) {
       candidatePolicy = ['gemini', ...candidatePolicy.filter((p) => p !== 'gemini')];
+    } else if (candidatePolicy.length === 0 && isProviderConfigured('gemini')) {
+      candidatePolicy = ['gemini'];
     }
 
     const ollamaConfigured = isProviderConfigured('ollama');
@@ -2110,7 +2186,12 @@ export class GatewayService {
     }
 
     // ── Pre-TTFT Provider Chain Loop ──────────────────────────────────────
+    let activeStreamController: AbortController | null = null;
     for (const provider of candidatePolicy) {
+      if (signal?.aborted) {
+        throw createClientAbortException();
+      }
+
       // Test-mode simulated outage injections
       if (overrides.simulateOutage === 'openai' && provider === 'openai') {
         providerChain.push('openai:simulated-504');
@@ -2133,38 +2214,61 @@ export class GatewayService {
         },
       });
 
+      const attemptController = new AbortController();
+      const onOuterAbort = () => attemptController.abort();
+      if (signal) {
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+
       try {
         let providerGen: AsyncGenerator<StreamChunk>;
         const simOutage = overrides.simulateOutage === 'absolute_blackout' ? undefined : overrides.simulateOutage;
         if (provider === 'openai') {
-          providerGen = streamOpenAI(body, overrides.timeoutMs, simOutage, signal);
+          providerGen = streamOpenAI(body, overrides.timeoutMs, simOutage, attemptController.signal);
         } else if (provider === 'anthropic') {
-          providerGen = streamAnthropic(body, overrides.timeoutMs, simOutage, signal);
+          providerGen = streamAnthropic(body, overrides.timeoutMs, simOutage, attemptController.signal);
         } else if (provider === 'gemini') {
-          providerGen = streamGemini(body, overrides.timeoutMs, simOutage as any, signal);
+          providerGen = streamGemini(body, overrides.timeoutMs, simOutage as any, attemptController.signal);
         } else if (provider === 'ollama' || provider === 'vllm' || provider === 'local') {
-          providerGen = streamOllama(body, overrides.timeoutMs, signal);
+          providerGen = streamOllama(body, overrides.timeoutMs, attemptController.signal);
         } else {
           throw new Error(`Upstream provider ${provider} not supported for streaming`);
         }
 
         // Test if the provider generator starts successfully (Pre-TTFT evaluation)
-        const firstResult = await providerGen.next();
+        // In voice mode, enforce strict TTFB timeout when a fallback provider is available;
+        // for the final/only provider, allow up to min(timeoutMs, 5000ms) to avoid dropping live calls.
+        const hasFallbackProvider =
+          candidatePolicy.indexOf(provider) < candidatePolicy.length - 1 || allowOllama;
+        const effectiveVoiceTtfbMs = hasFallbackProvider
+          ? overrides.voiceTtfbMs
+          : Math.max(overrides.voiceTtfbMs, Math.min(overrides.timeoutMs, 5000));
+        const firstResult = overrides.isVoiceMode
+          ? await this.nextWithTtfbTimeout(providerGen, effectiveVoiceTtfbMs, attemptController, provider)
+          : await providerGen.next();
 
         // Wrap back the pre-fetched first chunk along with the rest of the stream
         async function* prependChunk(
           first: IteratorResult<StreamChunk>,
           generator: AsyncGenerator<StreamChunk>,
         ): AsyncGenerator<StreamChunk> {
-          if (!first.done) {
-            yield first.value;
-          }
-          for await (const chunk of generator) {
-            yield chunk;
+          try {
+            if (!first.done) {
+              yield first.value;
+            }
+            for await (const chunk of generator) {
+              if (attemptController.signal.aborted) {
+                break;
+              }
+              yield chunk;
+            }
+          } finally {
+            await generator.return?.(undefined).catch(() => {});
           }
         }
 
         activeGenerator = prependChunk(firstResult, providerGen);
+        activeStreamController = attemptController;
 
         const code = 200;
         providerChain.push(`${provider}:${code}`);
@@ -2200,6 +2304,19 @@ export class GatewayService {
 
         break;
       } catch (err: any) {
+        if (signal?.aborted || isClientAbortError(err)) {
+          attemptController.abort();
+          if (signal) signal.removeEventListener('abort', onOuterAbort);
+          this.logger.log(`[Barge-In] Client aborted streaming request during ${provider} pre-TTFT; skipping failover.`);
+          if (sessionId && this.redis.isAvailable()) {
+            const redisKey = `session:metrics:${sessionId}`;
+            await this.redis.hincrby(redisKey, 'active_connections', -1).catch(() => {});
+          }
+          throw createClientAbortException();
+        }
+        attemptController.abort();
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+
         const code = err.statusCode ?? err.code ?? 'error';
         providerChain.push(`${provider}:${code}`);
         lastError = err;
@@ -2218,6 +2335,9 @@ export class GatewayService {
 
     // ── Tier 3: Continuity Fallback (Ollama) ─────────────────────────────
     if (!activeGenerator && allowOllama && overrides.simulateOutage !== 'absolute_blackout') {
+      if (signal?.aborted) {
+        throw createClientAbortException();
+      }
       this.prisma.executionEvent.create({
         data: {
           runId: run.id,
@@ -2226,23 +2346,39 @@ export class GatewayService {
         },
       }).catch((e) => this.logger.warn(`Failed to log streaming continuity retry event: ${e.message}`));
 
+      const ollamaController = new AbortController();
+      const onOuterAbort = () => ollamaController.abort();
+      if (signal) {
+        signal.addEventListener('abort', onOuterAbort, { once: true });
+      }
+
       try {
-        const providerGen = streamOllama(body, 3000, signal);
-        const firstResult = await providerGen.next();
+        const providerGen = streamOllama(body, 3000, ollamaController.signal);
+        const firstResult = overrides.isVoiceMode
+          ? await this.nextWithTtfbTimeout(providerGen, overrides.voiceTtfbMs, ollamaController, 'ollama')
+          : await providerGen.next();
 
         async function* prependChunk(
           first: IteratorResult<StreamChunk>,
           generator: AsyncGenerator<StreamChunk>,
         ): AsyncGenerator<StreamChunk> {
-          if (!first.done) {
-            yield first.value;
-          }
-          for await (const chunk of generator) {
-            yield chunk;
+          try {
+            if (!first.done) {
+              yield first.value;
+            }
+            for await (const chunk of generator) {
+              if (ollamaController.signal.aborted) {
+                break;
+              }
+              yield chunk;
+            }
+          } finally {
+            await generator.return?.(undefined).catch(() => {});
           }
         }
 
         activeGenerator = prependChunk(firstResult, providerGen);
+        activeStreamController = ollamaController;
         providerChain.push('ollama:200');
         finalProvider = 'ollama';
         if (!firstResult.done && firstResult.value.model) {
@@ -2259,6 +2395,16 @@ export class GatewayService {
           },
         });
       } catch (err: any) {
+        ollamaController.abort();
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+        if (signal?.aborted || isClientAbortError(err)) {
+          this.logger.log('[Barge-In] Client aborted streaming request during Ollama fallback; skipping failure penalty.');
+          if (sessionId && this.redis.isAvailable()) {
+            const redisKey = `session:metrics:${sessionId}`;
+            await this.redis.hincrby(redisKey, 'active_connections', -1).catch(() => {});
+          }
+          throw createClientAbortException();
+        }
         providerChain.push(`ollama:${err.code ?? 'error'}`);
         this.logger.error(`Ollama edge fallback stream failed: ${err.message}`);
         await this.logFailureEvent(run.id, 'ollama', err.message);
@@ -2280,13 +2426,13 @@ export class GatewayService {
         const redisKey = `session:metrics:${sessionId}`;
         await this.redis.hincrby(redisKey, 'consecutive_failures', 1).catch(() => {});
       }
-      throw {
+      throw new HttpException({
         statusCode: 503,
         error: 'all_providers_unavailable',
         message: 'All LLM routes and local fallback continuity nodes are completely unreachable for streaming.',
         providerChain,
         requestId,
-      };
+      }, 503);
     }
 
     // ── Composed Streaming Pipeline ──────────────────────────────────────
@@ -2455,6 +2601,8 @@ export class GatewayService {
         }
       },
       abort: async () => {
+        activeStreamController?.abort();
+        await activeGenerator?.return?.(undefined).catch(() => {});
         let shouldDecrement = false;
         if (!decremented) {
           decremented = true;
@@ -2473,6 +2621,35 @@ export class GatewayService {
         }
       },
     };
+  }
+
+  private async nextWithTtfbTimeout(
+    gen: AsyncGenerator<StreamChunk>,
+    ttfbMs: number,
+    attemptController: AbortController,
+    provider?: string,
+  ): Promise<IteratorResult<StreamChunk>> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        gen.next(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => {
+            attemptController.abort();
+            gen.return?.(undefined).catch(() => {});
+            reject({
+              statusCode: 504,
+              code: 'VOICE_TTFB_TIMEOUT',
+              message: `Voice TTFB timeout exceeded (${ttfbMs}ms) for provider ${provider ?? 'unknown'}`,
+            });
+          }, ttfbMs);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -2614,5 +2791,214 @@ export class GatewayService {
     }
 
     return { detected: false, reason: null };
+  }
+
+  private modelsCache: { expiresAt: number; payload: any } | null = null;
+
+  public clearModelsCache(): void {
+    this.modelsCache = null;
+  }
+
+  public async listModels(forceRefresh = false): Promise<{
+    object: 'list';
+    data: Array<{
+      id: string;
+      object: 'model';
+      created: number;
+      owned_by: string;
+      provider: string;
+      display_name?: string;
+    }>;
+    providers: Record<string, { status: 'ok' | 'unconfigured' | 'error'; count: number; error?: string }>;
+    cached: boolean;
+  }> {
+    const CACHE_TTL_MS = 5 * 60 * 1000;
+    const now = Date.now();
+    if (!forceRefresh && this.modelsCache && this.modelsCache.expiresAt > now) {
+      return { ...this.modelsCache.payload, cached: true };
+    }
+
+    const nowSec = Math.floor(now / 1000);
+    const providersSummary: Record<string, { status: 'ok' | 'unconfigured' | 'error'; count: number; error?: string }> = {
+      openai: { status: 'unconfigured', count: 0 },
+      anthropic: { status: 'unconfigured', count: 0 },
+      gemini: { status: 'unconfigured', count: 0 },
+      ollama: { status: 'unconfigured', count: 0 },
+    };
+
+    const tasks: Array<Promise<Array<{
+      id: string;
+      object: 'model';
+      created: number;
+      owned_by: string;
+      provider: string;
+      display_name?: string;
+    }>>> = [];
+
+    const openAiKey = process.env.OPENAI_API_KEY;
+    if (openAiKey) {
+      const openAiBase = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '');
+      tasks.push(
+        axios
+          .get(`${openAiBase}/models`, {
+            headers: { Authorization: `Bearer ${openAiKey}` },
+            timeout: 5000,
+          })
+          .then((res) => {
+            const list = Array.isArray(res.data?.data) ? res.data.data : [];
+            const mapped = list
+              .filter((m: any) => typeof m?.id === 'string' && m.id.trim().length > 0)
+              .map((m: any) => ({
+                id: m.id,
+                object: 'model' as const,
+                created: typeof m.created === 'number' ? m.created : nowSec,
+                owned_by: typeof m.owned_by === 'string' ? m.owned_by : 'openai',
+                provider: 'openai',
+              }));
+            providersSummary.openai = { status: 'ok', count: mapped.length };
+            return mapped;
+          })
+          .catch((err: any) => {
+            const msg = err?.response?.data?.error?.message || err?.message || 'Failed to fetch OpenAI models';
+            this.logger.warn(`[Models] OpenAI fetch failed: ${msg}`);
+            providersSummary.openai = { status: 'error', count: 0, error: msg };
+            return [];
+          }),
+      );
+    }
+
+    const anthropicKey = process.env.ANTHROPIC_API_KEY;
+    if (anthropicKey) {
+      const anthropicBase = (process.env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/+$/, '');
+      const anthropicModelsUrl = anthropicBase.endsWith('/v1')
+        ? `${anthropicBase}/models`
+        : `${anthropicBase}/v1/models`;
+      tasks.push(
+        axios
+          .get(anthropicModelsUrl, {
+            headers: {
+              'x-api-key': anthropicKey,
+              'anthropic-version': '2023-06-01',
+            },
+            timeout: 5000,
+          })
+          .then((res) => {
+            const list = Array.isArray(res.data?.data) ? res.data.data : [];
+            const mapped = list
+              .filter((m: any) => typeof m?.id === 'string' && m.id.trim().length > 0)
+              .map((m: any) => ({
+                id: m.id,
+                object: 'model' as const,
+                created: m.created_at ? Math.floor(Date.parse(m.created_at) / 1000) || nowSec : nowSec,
+                owned_by: 'anthropic',
+                provider: 'anthropic',
+                ...(typeof m.display_name === 'string' ? { display_name: m.display_name } : {}),
+              }));
+            providersSummary.anthropic = { status: 'ok', count: mapped.length };
+            return mapped;
+          })
+          .catch((err: any) => {
+            const msg = err?.response?.data?.error?.message || err?.message || 'Failed to fetch Anthropic models';
+            this.logger.warn(`[Models] Anthropic fetch failed: ${msg}`);
+            providersSummary.anthropic = { status: 'error', count: 0, error: msg };
+            return [];
+          }),
+      );
+    }
+
+    const geminiKey = process.env.GEMINI_API_KEY;
+    if (geminiKey) {
+      const rawGeminiBase = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, '');
+      const geminiModelsBase = rawGeminiBase.replace(/\/openai(?:\/v1)?$/, '');
+      tasks.push(
+        axios
+          .get(`${geminiModelsBase}/models`, {
+            params: { key: geminiKey, pageSize: 100 },
+            timeout: 5000,
+          })
+          .then((res) => {
+            const list = Array.isArray(res.data?.models) ? res.data.models : [];
+            const mapped = list
+              .filter((m: any) => typeof m?.name === 'string' && m.name.trim().length > 0)
+              .filter((m: any) => !Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes('generateContent'))
+              .map((m: any) => ({
+                id: m.name.replace(/^models\//, ''),
+                object: 'model' as const,
+                created: nowSec,
+                owned_by: 'google',
+                provider: 'gemini',
+                ...(typeof m.displayName === 'string' ? { display_name: m.displayName } : {}),
+              }));
+            providersSummary.gemini = { status: 'ok', count: mapped.length };
+            return mapped;
+          })
+          .catch((err: any) => {
+            const msg = err?.response?.data?.error?.message || err?.message || 'Failed to fetch Gemini models';
+            this.logger.warn(`[Models] Gemini fetch failed: ${msg}`);
+            providersSummary.gemini = { status: 'error', count: 0, error: msg };
+            return [];
+          }),
+      );
+    }
+
+    const ollamaUrl = (process.env.OLLAMA_URL || process.env.LOCAL_LLM_URL || '').replace(/\/+$/, '');
+    if (ollamaUrl) {
+      tasks.push(
+        axios
+          .get(`${ollamaUrl}/api/tags`, { timeout: 3000 })
+          .then((res) => {
+            const list = Array.isArray(res.data?.models) ? res.data.models : [];
+            const mapped = list
+              .filter((m: any) => typeof m?.name === 'string' && m.name.trim().length > 0)
+              .map((m: any) => ({
+                id: m.name,
+                object: 'model' as const,
+                created: m.modified_at ? Math.floor(Date.parse(m.modified_at) / 1000) || nowSec : nowSec,
+                owned_by: 'ollama',
+                provider: 'ollama',
+              }));
+            providersSummary.ollama = { status: 'ok', count: mapped.length };
+            return mapped;
+          })
+          .catch((err: any) => {
+            const msg = err?.message || 'Failed to fetch Ollama models';
+            this.logger.warn(`[Models] Ollama fetch failed: ${msg}`);
+            providersSummary.ollama = { status: 'error', count: 0, error: msg };
+            return [];
+          }),
+      );
+    }
+
+    const settled = await Promise.all(tasks);
+    const seen = new Set<string>();
+    const data: Array<{
+      id: string;
+      object: 'model';
+      created: number;
+      owned_by: string;
+      provider: string;
+      display_name?: string;
+    }> = [];
+
+    for (const group of settled) {
+      for (const item of group) {
+        if (!seen.has(item.id)) {
+          seen.add(item.id);
+          data.push(item);
+        }
+      }
+    }
+
+    const payload = {
+      object: 'list' as const,
+      data,
+      providers: providersSummary,
+    };
+    this.modelsCache = {
+      expiresAt: now + CACHE_TTL_MS,
+      payload,
+    };
+
+    return { ...payload, cached: false };
   }
 }

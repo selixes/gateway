@@ -1,4 +1,4 @@
-import { Controller, Post, Get, Param, Body, Headers, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common';
+import { Controller, Post, Get, Param, Body, Headers, Query, Req, Res, UseGuards, UseInterceptors } from '@nestjs/common';
 import { GatewayService } from './gateway.service';
 import { ClerkAuthGuard } from '../auth/clerk-auth.guard';
 import { RolesGuard } from '../auth/roles.guard';
@@ -29,6 +29,12 @@ export class GatewayController {
   ) {}
 
 
+  @Get('models')
+  @UseGuards(ClerkAuthGuard)
+  async listModels(@Query('refresh') refresh?: string) {
+    return this.gatewayService.listModels(refresh === 'true' || refresh === '1');
+  }
+
   @Post('chat/completions')
   @UseGuards(ClerkAuthGuard, QuotaGuard)
   @UseInterceptors(IdempotencyInterceptor, PromptCacheInterceptor, ResponseHeadersInterceptor)
@@ -40,13 +46,44 @@ export class GatewayController {
   ) {
     if (body.stream) {
       const abortController = new AbortController();
-      const handle = await this.gatewayService.handleChatCompletionStream(
-        body,
-        headers,
-        req.resolvedApiKey,
-        abortController.signal,
-        req.idempotencyCacheKey,
-      );
+      let completed = false;
+      let clientAborted = false;
+      let handle: Awaited<ReturnType<GatewayService['handleChatCompletionStream']>> | null = null;
+
+      const onClientAbort = () => {
+        if (!completed && !clientAborted) {
+          clientAborted = true;
+          abortController.abort();
+          handle?.abort().catch(() => {});
+          handle?.stream?.return?.(undefined).catch(() => {});
+        }
+      };
+
+      res.on('close', onClientAbort);
+      if (typeof req?.on === 'function') {
+        req.on('aborted', onClientAbort);
+      }
+
+      try {
+        handle = await this.gatewayService.handleChatCompletionStream(
+          body,
+          headers,
+          req.resolvedApiKey,
+          abortController.signal,
+          req.idempotencyCacheKey,
+        );
+      } catch (err) {
+        if (clientAborted) {
+          return;
+        }
+        throw err;
+      }
+
+      if (clientAborted) {
+        await handle.abort().catch(() => {});
+        await handle.stream?.return?.(undefined).catch(() => {});
+        return;
+      }
 
       res.setHeader('Content-Type', 'text/event-stream');
       res.setHeader('Cache-Control', 'no-cache');
@@ -63,16 +100,6 @@ export class GatewayController {
 
       const id = `chatcmpl-${handle.requestId}`;
       const created = Math.floor(Date.now() / 1000);
-
-      let completed = false;
-      let clientAborted = false;
-      res.on('close', () => {
-        if (!completed) {
-          clientAborted = true;
-          abortController.abort();
-          handle.abort().catch(() => {});
-        }
-      });
 
       const startStreamTime = Date.now();
       const MAX_STREAM_DURATION_MS = 60000; // 60s cap
@@ -120,13 +147,25 @@ export class GatewayController {
             if (!canWrite) {
               await new Promise<void>((resolve) => res.once('drain', resolve));
             }
+          } else if (chunk.type === 'tool_calls') {
+            const canWrite = res.write(`data: ${JSON.stringify({
+              id,
+              object: 'chat.completion.chunk',
+              created,
+              model: handle.getFinalModel(),
+              choices: [{ index: 0, delta: { tool_calls: chunk.toolCalls }, finish_reason: null }]
+            })}\n\n`);
+
+            if (!canWrite) {
+              await new Promise<void>((resolve) => res.once('drain', resolve));
+            }
           } else if (chunk.type === 'end') {
             res.write(`data: ${JSON.stringify({
               id,
               object: 'chat.completion.chunk',
               created,
               model: handle.getFinalModel(),
-              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }]
+              choices: [{ index: 0, delta: {}, finish_reason: chunk.finishReason || 'stop' }]
             })}\n\n`);
           }
         }

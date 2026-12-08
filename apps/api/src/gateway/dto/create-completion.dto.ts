@@ -47,4 +47,36 @@ export class CreateCompletionDto {
 
   @IsOptional()
   stream?: boolean;
+
+  @IsOptional()
+  @IsArray()
+  tools?: any[];
+
+  @IsOptional()
+  tool_choice?: any;
+
+  @IsOptional()
+  parallel_tool_calls?: boolean;
+
+  @IsOptional()
+  response_format?: any;
+
+  @IsOptional()
+  stop?: string | string[];
+
+  @IsOptional()
+  @IsNumber()
+  seed?: number;
+
+  @IsOptional()
+  @IsNumber()
+  presence_penalty?: number;
+
+  @IsOptional()
+  @IsNumber()
+  frequency_penalty?: number;
+
+  @IsOptional()
+  @IsString()
+  user?: string;
 }

@@ -21,10 +21,11 @@ export async function* streamGemini(
   }
 
   const geminiApiKey = process.env.GEMINI_API_KEY;
-  const targetModel = body.model === 'gemini-3.5-flash' || body.model === 'gemini-3.1-pro' 
-    ? body.model 
-    : 'gemini-3.5-flash';
-  const geminiBaseUrl = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai/v1').replace(/\/+$/, '');
+  const requestedModel = typeof body.model === 'string' ? body.model.trim() : '';
+  const targetModel = requestedModel.startsWith('gemini-')
+    ? requestedModel
+    : (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite');
+  const geminiBaseUrl = (process.env.GEMINI_BASE_URL || 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, '');
   const allowMock = process.env.NODE_ENV !== 'production' && process.env.SELIXES_ALLOW_MOCK !== 'false';
 
   if (!geminiApiKey) {
@@ -128,11 +129,20 @@ export async function* streamGemini(
                   latency: { ttftMs: Date.now() - started },
                 };
               }
-              const token = parsed.choices?.[0]?.delta?.content ?? '';
+              const delta = parsed.choices?.[0]?.delta;
+              const token = delta?.content ?? '';
               if (token) {
                 yield {
                   type: 'token',
                   content: token,
+                  provider: 'gemini',
+                  model: targetModel,
+                };
+              }
+              if (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) {
+                yield {
+                  type: 'tool_calls',
+                  toolCalls: delta.tool_calls,
                   provider: 'gemini',
                   model: targetModel,
                 };
