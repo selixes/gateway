@@ -20,10 +20,46 @@ export default function ContactClient() {
   const [interest, setInterest] = useState('pilot');
   const [message, setMessage] = useState('');
   const [submitted, setSubmitted] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitted(true);
+    setSending(true);
+    setErrorMsg('');
+    try {
+      const res = await fetch('/api/contact', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, email, company, interest, message }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to send');
+      }
+      setSubmitted(true);
+    } catch {
+      try {
+        const fallback = await fetch('https://formsubmit.co/ajax/support@selixes.com', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            name,
+            email,
+            company,
+            interest,
+            message,
+            _subject: `Selixes ${interest} Inquiry — ${company || name}`,
+          }),
+        });
+        if (!fallback.ok) throw new Error('Fallback failed');
+        setSubmitted(true);
+      } catch {
+        setErrorMsg('Unable to send right now. Please email support@selixes.com directly.');
+      }
+    } finally {
+      setSending(false);
+    }
   };
 
   return (
@@ -127,8 +163,11 @@ export default function ContactClient() {
                   <label style={{ fontSize: '0.775rem', fontWeight: 600, color: '#a1a1b2', display: 'block', marginBottom: '4px' }}>Message / Workload Details</label>
                   <textarea value={message} onChange={e => setMessage(e.target.value)} rows={3} style={{ width: '100%', background: '#121217', border: '1px solid #222230', borderRadius: '6px', padding: '8px 12px', color: '#fff', outline: 'none', resize: 'vertical' }} />
                 </div>
-                <button type="submit" className="btn-primary" style={{ justifyContent: 'center', padding: '0.75rem 0', borderRadius: '6px', fontSize: '0.875rem', fontWeight: 600 }}>
-                  Submit Pilot Request
+                {errorMsg && (
+                  <p style={{ fontSize: '0.8rem', color: '#fb7185', margin: 0 }}>{errorMsg}</p>
+                )}
+                <button type="submit" disabled={sending} className="btn-primary" style={{ justifyContent: 'center', padding: '0.75rem 0', borderRadius: '6px', fontSize: '0.875rem', fontWeight: 600, opacity: sending ? 0.65 : 1 }}>
+                  {sending ? 'Sending...' : 'Submit Pilot Request'}
                 </button>
               </form>
             )}
